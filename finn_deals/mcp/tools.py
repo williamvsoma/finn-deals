@@ -5,17 +5,23 @@ import json
 import math
 import re
 from datetime import UTC, datetime
-from typing import Any, Literal, get_args
+from typing import Annotated, Any, Literal, get_args
 
 import requests
 from mcp.server.fastmcp.utilities.types import Image
+from pydantic import Field
 
 from finn_deals.mcp.client import FinnListingClient
-from finn_deals.mcp.deals import compare_listings, review_signals
+from finn_deals.mcp.deals import (
+    PLACEHOLDER_PRICE_MAX,
+    compare_listings,
+    review_signals,
+)
 from finn_deals.mcp.filters import (
     FilterGroup,
     FinnFilters,
     discover_options,
+    resolve_location,
     validate_filters,
     verify_selected,
 )
@@ -32,6 +38,64 @@ DEFAULT_MAX_PAGES = 2
 SortOrder = Literal[
     "RELEVANCE", "PUBLISHED_DESC", "PUBLISHED_ASC", "PRICE_ASC", "PRICE_DESC"
 ]
+
+# Parameter types shared by the tools. The limits here reach the agent through the schema.
+# The functions check them again for direct Python callers.
+Query = Annotated[
+    str,
+    Field(
+        description="Search words, in Norwegian for best coverage. May be empty when finn_filters is set."
+    ),
+]
+PriceTo = Annotated[float, Field(ge=0, description="Highest asking price in NOK.")]
+Location = Annotated[
+    str,
+    Field(
+        description='County, municipality or city district by its FINN name, e.g. "Stavanger". Covers every ad in that area. Leave empty for all of Norway.'
+    ),
+]
+MaxPages = Annotated[
+    int,
+    Field(
+        ge=1,
+        le=5,
+        description="FINN result pages to fetch, about 50 ads each. If truncated is true, narrow the search or raise this.",
+    ),
+]
+Sort = Annotated[
+    SortOrder,
+    Field(
+        description="FINN's order. It decides which ads are fetched when there are more than max_pages can hold."
+    ),
+]
+RequiredTerms = Annotated[
+    list[str] | None,
+    Field(
+        description='Whole words or phrases that must all be in the title, e.g. ["iPhone", "13"]. Applied after fetching.'
+    ),
+]
+ExcludeTerms = Annotated[
+    list[str] | None,
+    Field(
+        description='Drop ads with any of these words in the title, e.g. ["deksel", "Pro"]. Applied after fetching.'
+    ),
+]
+Filters = Annotated[
+    FinnFilters | None,
+    Field(
+        description="Codes from finn_discover_filters, combined in one object. Never names: use location for a place name."
+    ),
+]
+ViewOption = Annotated[
+    View,
+    Field(
+        description="compact suits most uses. full adds every field and can be over 40,000 characters for a search."
+    ),
+]
+AdId = Annotated[
+    str | int, Field(description="The ad_id from a result, or the number in an ad URL.")
+]
+
 _client: FinnListingClient | None = None
 
 
@@ -132,6 +196,13 @@ def _search(
     ):
         raise ValueError("Unsupported sort order")
     client = get_finn_client()
+    area = None
+    if location.strip():
+        if "location" in finn_filters:
+            raise ValueError("Use either location or finn_filters.location, not both")
+        # An unfiltered page always lists every area, whatever the query matches.
+        area = resolve_location(client.search("", trade_type=1), location)
+        finn_filters = {**finn_filters, **area["finn_filters"]}
     listings: list[dict[str, Any]] = []
     seen: set[str] = set()
     total = scanned = pages = unpriced = 0
@@ -176,8 +247,6 @@ def _search(
                 continue
             if not price_from <= row["price_amount"] <= price_to:
                 continue
-            if location.strip().casefold() not in (listing.location or "").casefold():
-                continue
             if not _matches_title(listing.title, required_terms, exclude_terms):
                 continue
             listings.append(row)
@@ -200,13 +269,13 @@ def _search(
         "filters": {
             "price_from": price_from,
             "price_to": price_to,
-            "location": location,
+            "location": " > ".join(area["path"]) if area else "",
             "finn_filters": finn_filters,
             "required_terms": required_terms,
             "exclude_terms": exclude_terms,
             "sort": sort,
         },
-        "coverage_note": "Bounded sample of Torget sale ads. FINN filters apply before paging. Location substring and title filters apply after fetching; empty local results do not prove none exist. Asking prices exclude shipping and payment fees.",
+        "coverage_note": "Bounded sample of Torget sale ads. Location and FINN filters apply before paging. Title filters apply after fetching; empty local results do not prove none exist. Asking prices exclude shipping and payment fees.",
     }
 
 
@@ -222,18 +291,30 @@ def _discover_filters(
 
 
 async def finn_discover_filters(
-    group: FilterGroup,
-    query: str = "",
-    text: str = "",
-    limit: int = 8,
-    finn_filters: FinnFilters | None = None,
+    group: Annotated[FilterGroup, Field(description="The kind of filter to look up.")],
+    query: Annotated[
+        str,
+        Field(
+            description="Search words the hit counts apply to. Empty counts all ads."
+        ),
+    ] = "",
+    text: Annotated[
+        str,
+        Field(
+            description='Norwegian name to look for, e.g. "Høyttalere". Empty returns the options with most hits.'
+        ),
+    ] = "",
+    limit: Annotated[
+        int, Field(ge=1, le=50, description="Most options to return.")
+    ] = 8,
+    finn_filters: Filters = None,
 ) -> str:
-    """Look up native FINN filters by Norwegian label, e.g. group="location", text="Stavanger".
+    """Look up FINN's codes for category, brand, condition, shipping, seller type and area.
 
-    Pass an option's finn_filters object to finn_search or finn_find_deals, or combine
-    keys from different groups. Discovery takes one page. Hits reflect the upstream query
-    and selected FINN filters. Text matches any part of the hierarchy and includes zero-hit
-    options. Without text, returns the most populated options.
+    Pass an option's finn_filters object to finn_search or finn_find_deals. Merge objects
+    from different groups to combine filters. A plain place name needs no lookup: use the
+    location parameter of those tools. Text also matches parent names, so a county returns
+    its municipalities.
     """
     return _json(
         await asyncio.to_thread(
@@ -243,24 +324,39 @@ async def finn_discover_filters(
 
 
 async def finn_search(
-    query: str = "",
-    price_from: float = 0.0,
-    price_to: float = DEFAULT_PRICE_MAX,
-    location: str = "",
-    max_pages: int = DEFAULT_MAX_PAGES,
-    sort: SortOrder = "RELEVANCE",
-    required_terms: list[str] | None = None,
-    exclude_terms: list[str] | None = None,
-    finn_filters: FinnFilters | None = None,
-    view: View = "compact",
-    limit: int | None = None,
-    offset: int = 0,
+    query: Query = "",
+    price_from: Annotated[
+        float,
+        Field(
+            ge=0,
+            description="Lowest asking price in NOK. Use 11 to skip placeholder prices.",
+        ),
+    ] = 0.0,
+    price_to: PriceTo = DEFAULT_PRICE_MAX,
+    location: Location = "",
+    max_pages: MaxPages = DEFAULT_MAX_PAGES,
+    sort: Sort = "RELEVANCE",
+    required_terms: RequiredTerms = None,
+    exclude_terms: ExcludeTerms = None,
+    finn_filters: Filters = None,
+    view: ViewOption = "compact",
+    limit: Annotated[
+        int | None,
+        Field(
+            ge=1,
+            le=250,
+            description="Rows to return. Default 10 in compact view, all in full view.",
+        ),
+    ] = None,
+    offset: Annotated[
+        int, Field(ge=0, description="Rows to skip. Pass next_offset to continue.")
+    ] = 0,
 ) -> str:
-    """Search sale ads. Returns 10 compact rows by default. Pass next_offset as offset for more sampled rows.
+    """Search FINN Torget sale ads. Use it to explore, and to find comparable ads.
 
-    Use finn_filters from finn_discover_filters to narrow before paging (1–5 pages).
-    Location substring and required/excluded title terms filter the sample locally.
-    With view="full" and no limit, returns all matched rows and listing fields.
+    count is the matches among the fetched ads and total_matches is FINN's own count.
+    truncated means FINN has more ads than were fetched, so an empty result is not proof
+    that none exist. For candidates with description and warnings, use finn_find_deals.
     """
     if offset < 0 or (limit is not None and not 1 <= limit <= 250):
         raise ValueError("Use a nonnegative offset and a limit between 1 and 250")
@@ -279,11 +375,12 @@ async def finn_search(
     return _json(search_window(search, view, limit, offset))
 
 
-async def finn_get_listing(ad_id: str, view: View = "compact") -> str:
-    """Inspect one numeric ad ID. Compact includes a description excerpt, condition, availability and photo count.
-    Request view="full" for the entire description, photo URLs, seller fields and metadata.
+async def finn_get_listing(ad_id: AdId, view: ViewOption = "compact") -> str:
+    """Read one ad: description excerpt, condition, availability, shipping and photo count.
+
+    Request view="full" for the entire description, photo URLs, seller and metadata.
     """
-    detail = await asyncio.to_thread(get_finn_client().get_item, ad_id)
+    detail = await asyncio.to_thread(get_finn_client().get_item, str(ad_id))
     return _json(detail if view == "full" else compact_listing(detail))
 
 
@@ -317,13 +414,18 @@ def _get_image(ad_id: str, image_index: int) -> Image:
     return Image(data=data, format=image_format)
 
 
-async def finn_get_image(ad_id: str, image_index: int = 0) -> Image:
-    """View a listing photo (zero-based image_index, default main photo).
-
-    Inspect wear, model labels, accessories and damage. Image format is detected
-    from bytes because FINN image URLs often have no extension.
-    """
-    return await asyncio.to_thread(_get_image, ad_id, image_index)
+async def finn_get_image(
+    ad_id: AdId,
+    image_index: Annotated[
+        int,
+        Field(
+            ge=0,
+            description="0 is the main photo. The last one is num_images - 1 from finn_get_listing.",
+        ),
+    ] = 0,
+) -> Image:
+    """View one photo from an ad, to check wear, model labels, accessories and damage."""
+    return await asyncio.to_thread(_get_image, str(ad_id), image_index)
 
 
 def _find_deals(
@@ -391,21 +493,34 @@ def _find_deals(
 
 
 async def finn_find_deals(
-    query: str = "",
-    price_from: float = 1.0,
-    price_to: float = DEFAULT_PRICE_MAX,
-    location: str = "",
-    max_pages: int = DEFAULT_MAX_PAGES,
-    limit: int = 5,
-    sort: SortOrder = "PRICE_ASC",
-    required_terms: list[str] | None = None,
-    exclude_terms: list[str] | None = None,
-    finn_filters: FinnFilters | None = None,
-    view: View = "compact",
+    query: Query = "",
+    price_from: Annotated[
+        float,
+        Field(
+            ge=0,
+            description="Lowest asking price in NOK. The default skips the 1–10 kr placeholders used for swaps and bids. Pass 0 to include them.",
+        ),
+    ] = PLACEHOLDER_PRICE_MAX
+    + 1,
+    price_to: PriceTo = DEFAULT_PRICE_MAX,
+    location: Location = "",
+    max_pages: MaxPages = DEFAULT_MAX_PAGES,
+    limit: Annotated[
+        int,
+        Field(ge=1, le=10, description="Candidates to return. Each one is fetched."),
+    ] = 5,
+    sort: Sort = "RELEVANCE",
+    required_terms: RequiredTerms = None,
+    exclude_terms: ExcludeTerms = None,
+    finn_filters: Filters = None,
+    view: ViewOption = "compact",
 ) -> str:
-    """Shortlist up to 10 research leads with condition, seller excerpts and review signals.
-    Use finn_filters from finn_discover_filters for native filters. PRICE_ASC finds cheap leads.
-    Request view="full" for complete candidates, photo URLs and the entire search sample.
+    """Search and open the top ads in one call: condition, seller excerpts and review signals.
+
+    Candidates are leads to check, not proven deals. PRICE_ASC finds the cheapest, but for
+    a broad query those are mostly accessories: set price_from, a category filter or
+    exclude_terms first. Then use finn_search without the buyer's limits to find comparable
+    ads, and finn_compare_listings to compare prices.
     """
     shortlist = await asyncio.to_thread(
         _find_deals,
@@ -423,8 +538,8 @@ async def finn_find_deals(
     return _json(shortlist if view == "full" else compact_shortlist(shortlist))
 
 
-def _compare(ad_ids: list[str]) -> dict[str, Any]:
-    ids = list(dict.fromkeys(ad_ids))
+def _compare(ad_ids: list[str | int]) -> dict[str, Any]:
+    ids = list(dict.fromkeys(str(ad_id) for ad_id in ad_ids))
     if not 2 <= len(ids) <= 10:
         raise ValueError(
             "Provide 2–10 distinct ad IDs: candidates and selected comparables"
@@ -443,9 +558,21 @@ def _compare(ad_ids: list[str]) -> dict[str, Any]:
     }
 
 
-async def finn_compare_listings(ad_ids: list[str], view: View = "compact") -> str:
-    """Compare asking prices for 2–10 distinct, caller-selected ads. Percentages require 3 active priced NOK peers.
-    Verify model, condition and bundle equivalence. Request view="full" for all listing fields.
+async def finn_compare_listings(
+    ad_ids: Annotated[
+        list[str | int],
+        Field(
+            min_length=2,
+            max_length=10,
+            description="ad_id of the candidate and of ads for the same product. Use 4 or more to get percentages.",
+        ),
+    ],
+    view: ViewOption = "compact",
+) -> str:
+    """Compare the asking price of each ad with the median of the others.
+
+    The tool does not check that the ads are equivalent. First verify model, variant,
+    condition and included parts. A percentage needs 3 other active ads priced in NOK.
     """
     comparison = await asyncio.to_thread(_compare, ad_ids)
     return _json(comparison if view == "full" else compact_comparison(comparison))

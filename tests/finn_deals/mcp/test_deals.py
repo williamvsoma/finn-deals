@@ -158,6 +158,7 @@ def test_shortlist_preserves_partial_detail_errors(monkeypatch):
                 limit=2,
                 required_terms=["13"],
                 exclude_terms=["Pro"],
+                sort="PRICE_ASC",
             )
         )
     )

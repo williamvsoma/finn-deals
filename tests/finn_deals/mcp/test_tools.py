@@ -120,14 +120,12 @@ def test_finn_search_returns_filtered_listings_json(
 ) -> None:
     monkeypatch.setattr(tools, "_client", FakeClient(df=_listing_df()))
 
-    result = asyncio.run(
-        finn_search(query="gitar", price_from=0.0, price_to=1000.0, location="oslo")
-    )
+    result = asyncio.run(finn_search(query="gitar", price_from=120.0, price_to=1000.0))
 
     payload = json.loads(result)
     assert payload["query"] == "gitar"
     assert payload["count"] == 2
-    assert {listing["ad_id"] for listing in payload["listings"]} == {"1", "2"}
+    assert {listing["ad_id"] for listing in payload["listings"]} == {"2", "3"}
 
 
 def test_finn_search_returns_empty_listings_when_nothing_matches(
