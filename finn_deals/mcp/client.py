@@ -283,6 +283,10 @@ class FinnListingClient(FinnAPI):
     def _get_with_retries(self, url: str, params: dict[str, Any]) -> requests.Response:
         # The shared HTTP adapter retries transient errors, but never missing ads.
         resp = self.session.get(url, params=params, timeout=15)
+        if resp.status_code in (404, 410):
+            raise ValueError(
+                "FINN has no such listing. It was probably sold or removed; use another ad"
+            )
         resp.raise_for_status()
         return resp
 

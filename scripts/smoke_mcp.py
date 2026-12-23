@@ -68,6 +68,17 @@ async def run(query: str) -> None:
             flush=True,
         )
 
+        local = payload(
+            await call(
+                "finn_search", {"query": query, "location": "Oslo", "max_pages": 1}
+            )
+        )
+        assert local["filters"]["finn_filters"].get("location"), local["filters"]
+        print(
+            f"PASS: place name search in Oslo ({local['total_matches']} matches)",
+            flush=True,
+        )
+
         search = payload(
             await call(
                 "finn_search",

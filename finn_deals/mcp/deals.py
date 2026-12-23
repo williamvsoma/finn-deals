@@ -5,12 +5,15 @@ import re
 from statistics import median
 from typing import Any
 
+# Sellers enter 1-10 kr when the real price is in the text, or when they want a swap or bids.
+PLACEHOLDER_PRICE_MAX = 10
+
 
 def review_signals(listing: dict[str, Any]) -> list[str]:
     """Surface seller phrases to review; matches do not establish actual defects."""
     signals = []
     price = listing.get("price_amount")
-    if isinstance(price, (int, float)) and 0 < price <= 10:
+    if isinstance(price, (int, float)) and 0 < price <= PLACEHOLDER_PRICE_MAX:
         signals.append(
             "Very low asking price may be a placeholder; verify the actual price in the description"
         )

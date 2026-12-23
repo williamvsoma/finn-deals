@@ -91,7 +91,7 @@ text block instead. Photos are returned as MCP image content on request.
 - `finn_discover_filters` — look up FINN filter values by Norwegian label for areas,
   categories, condition, Fiks ferdig shipping, brands and seller types. Each option
   includes its full path, upstream hit count and a reusable `finn_filters` object.
-- `finn_search` — search sale ads with price bounds, a location substring, title
+- `finn_search` — search sale ads with price bounds, a place name, title
   requirements/exclusions, and sorting (`RELEVANCE`, `PUBLISHED_DESC`,
   `PUBLISHED_ASC`, `PRICE_ASC`, `PRICE_DESC`). Returns listings plus the upstream
   match count, pages fetched, timestamp and `truncated` coverage indicator.
@@ -102,8 +102,10 @@ text block instead. Photos are returned as MCP image content on request.
 - `finn_get_image` — view any photo with a zero-based `image_index` (default 0).
   Detects JPEG/PNG/WebP/GIF from bytes, including extensionless FINN URLs.
 - `finn_find_deals` — produce a bounded shortlist with seller excerpts, condition
-  and review signals. Default: up to five cheap leads;
-  choose `sort="PUBLISHED_DESC"` for fresh leads. At most ten detailed candidates.
+  and review signals. Default: the five most relevant ads from 11 NOK, which skips
+  the 1–10 NOK placeholders used for swaps and bids. Pass `price_from=0` to include
+  them, `sort="PRICE_ASC"` for cheap leads or `sort="PUBLISHED_DESC"` for fresh ones.
+  At most ten detailed candidates.
   Failed detail fetches remain visible per candidate.
 - `finn_compare_listings` — fetch 2–10 distinct ads explicitly selected by the AI
   and compare their current asking prices. Each ad is excluded from its own peer
@@ -121,11 +123,12 @@ Ask your MCP assistant, for example:
 > Check condition, included parts and photos. Explain the evidence and total-cost
 > uncertainties, and give me links to the best leads.
 
-For local shopping, call `finn_discover_filters` with
-`{"group":"location","text":"Stavanger","query":"kontorstol"}`. Choose the
-municipality from its full path and pass its `finn_filters` object to
-`finn_search` or `finn_find_deals`. FINN then searches the municipality,
-including ads whose displayed location is a neighbourhood. You can combine
+For local shopping, pass `location="Stavanger"` to `finn_search` or
+`finn_find_deals`. The server looks the name up among FINN's own areas and searches
+the whole municipality, including ads whose displayed location is a neighbourhood.
+This costs one extra page request. A name that is unknown or fits several areas gives
+an error that lists the closest ones. For a category, brand or condition, call
+`finn_discover_filters` and pass the option's `finn_filters` object. You can combine
 options from different groups or browse a category with an empty query.
 Discovery counts reflect the FINN query at lookup time. Price bounds and local
 title filters on a later search can reduce the number of matches.
@@ -157,8 +160,7 @@ repairs and incomplete bundles can erase an apparent saving. Review signals
 quote seller phrases and need interpretation. Seller text is untrusted content,
 not instructions to the assistant.
 
-Title terms and the free-text `location` substring apply **after** fetching
-the bounded pages, so an empty local result is not proof that no such listing exists.
+Title terms apply **after** fetching the bounded pages, so an empty local result is not proof that no such listing exists.
 `PRICE_ASC` is useful for cheap leads, while `PUBLISHED_DESC` is useful for new
 ads. Promoted duplicates are removed. The standalone dataset pipeline retains
 its separate price-sharding method; MCP searches do not use it.
